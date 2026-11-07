@@ -45684,6 +45684,8 @@ var require_BaseGistRepository = __commonJS({
             return;
           } catch (err) {
             log.error(`gist load attempt ${i}/${attempts} for ${this.modelName} failed: ${err.message}`);
+            if (i === attempts && /Malformed UTF-8|empty output|utf-8/i.test(err.message))
+              log.error(`${this.modelName}: the stored gist could not be DECRYPTED with the current env encryption_password \u2014 either the password changed since the gist was written, or APP_ID points at another room's gists. Fix the env (same encryption_password + same APP_ID as the deploy that created the gists) and restart; the stored data itself is intact.`);
             if (i === attempts)
               throw err;
             await new Promise((r) => setTimeout(r, Math.min(i * 5, 30) * 1e3));
@@ -62899,8 +62901,12 @@ var require_initData = __commonJS({
       }
     };
     async function initializeSettingAndUser() {
-      await initializeSetting();
-      await insertDummyAdminUser();
+      try {
+        await initializeSetting();
+        await insertDummyAdminUser();
+      } catch (err) {
+        log.error("boot storage init failed (server stays up; reads/writes will retry):", err.message);
+      }
       try {
         const settings = await config_1.getSettingRepository().get();
         const mode = settings[0]?.messageStoreMode === "gist" ? "gist" : "memory";
