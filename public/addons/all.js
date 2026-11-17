@@ -1,6 +1,6 @@
 /* "Our Discussion Room" — ONE-FILE addon bundle (auto-generated).
    DO NOT EDIT — edit the individual files in public/addons/ and run
-   `node scripts/build-addons.mjs`. Generated 2026-11-09T11:06:55.683Z.
+   `node scripts/build-addons.mjs`. Generated 2026-11-13T10:29:31.547Z.
    Order preserved from the historical index.html script sequence; every
    module keeps its own IIFE + guard variable, so behavior is identical
    to loading the files separately (defer order). */
@@ -88,6 +88,21 @@
   "use strict";
   if (window.__bcaAddon) return;
   window.__bcaAddon = true;
+
+  // ---------- owner request 2026-11-13: the site's default language is BANGLA ----------
+  // The React bundle initializes i18next with lf()||"bn", but its
+  // LanguageSwitcher writes "en" to localStorage when the key is missing.
+  // This bundle evaluates after the app's scripts yet BEFORE React's first
+  // commit (defer order + scheduled render), so seeding here means the
+  // switcher reads "bn" on mount and the whole app starts in Bangla.
+  try {
+    if (!localStorage.getItem("langPref")) {
+      localStorage.setItem("langPref", "bn");
+      // belt & braces: re-assert shortly after boot in case something cleared it
+      setTimeout(() => { try { if (!localStorage.getItem("langPref")) localStorage.setItem("langPref", "bn"); } catch { /* noop */ } }, 60);
+      setTimeout(() => { try { if (!localStorage.getItem("langPref")) localStorage.setItem("langPref", "bn"); } catch { /* noop */ } }, 600);
+    }
+  } catch { /* storage unavailable */ }
 
   // ---------- shared helpers ----------
   const root = () => {
@@ -567,8 +582,38 @@
     return node;
   }
 
+  function escapeClipboardHtml(text) {
+    return String(text ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  /** paste-ready fragment: rewrite the app-relative URLs the clones carry
+      (media bubbles point at /api/chat/media/…) to absolute ones — outside
+      the app a relative src silently renders as a broken image */
+  function prepareClipboardNode(node) {
+    try {
+      node.querySelectorAll("img[src^='/'],audio[src^='/'],source[src^='/'],a[href^='/']").forEach((el) => {
+        const attr = el.hasAttribute("src") ? "src" : "href";
+        el.setAttribute(attr, new URL(el.getAttribute(attr), location.origin).href);
+      });
+    } catch { /* best effort */ }
+    return node;
+  }
+
+  /** the bundled app's own "Load more" button (top of the chat panel),
+      matched by its rendered label in both app languages */
+  function findLoadMoreButton() {
+    const labels = ["Load more", "আরও মেসেজ লোড করুন", "আরো মেসেজ লোড করুন"];
+    for (const b of document.querySelectorAll(".chat-panel button, .chat-panel label, .chat-panel a, button.load-btn")) {
+      const txt = (b.textContent || "").trim();
+      if (labels.includes(txt)) return b;
+    }
+    return null;
+  }
+
   async function captureMessagesHtml(progress) {
-    if (!messageNodes().length) throw new Error("no messages on screen");
     const scroller = findChatScroller();
     const seen = new Map(); // id -> clone (virtualization may unmount as we scroll)
     const grab = () => {
@@ -578,26 +623,46 @@
       }
     };
     grab();
-    const wasAt = scroller ? scroller.scrollTop : 0;
     if (scroller) {
       let stale = 0;
       let prev = seen.size;
-      for (let i = 0; i < 400 && stale < 5; i++) {
+      let clickRounds = 0;
+      for (let i = 0; i < 400 && stale < 5 && clickRounds < 30; i++) {
         scroller.scrollTop = 0; // jumping to the top makes the app page in older history
         await sleepMs(320);
         grab();
         if (progress) progress(seen.size);
-        if (seen.size === prev) stale++;
-        else { stale = 0; prev = seen.size; }
+        if (seen.size === prev) {
+          stale++;
+          // owner request 2026-11-13: the virtualized list does NOT page on
+          // scroll — older history only arrives via the app's own "Load more"
+          // button, so click it ourselves whenever the scroll pass goes quiet
+          const btn = findLoadMoreButton();
+          if (btn && !btn.disabled) {
+            btn.click();
+            clickRounds++;
+            stale = 0;
+            await sleepMs(450);
+            grab();
+            if (progress) progress(seen.size);
+          }
+        } else { stale = 0; prev = seen.size; }
       }
       scroller.scrollTop = scroller.scrollHeight; // back to the live bottom
-      void wasAt;
+    }
+    // owner request 2026-11-13: an empty screen must not kill the copy —
+    // fall back to the server's txt export so the clipboard always holds
+    // the FULL conversation
+    if (!seen.size) {
+      const res = await fetch(`/api/chat/export?format=txt&lang=${curLang()}`, { credentials: "same-origin" });
+      if (!res.ok) throw new Error("no messages on screen");
+      return `<pre style="white-space:pre-wrap;font-family:inherit">${escapeClipboardHtml(await res.text())}</pre>`;
     }
     // the copy IS the rendered fragments — byte-for-byte what the browser has,
     // one <div id="message-N">…</div> per message, joined in id order
     const parts = [];
     for (const id of [...seen.keys()].sort((a, b) => a - b)) {
-      parts.push(cleanMessageClone(seen.get(id)).outerHTML);
+      parts.push(prepareClipboardNode(cleanMessageClone(seen.get(id))).outerHTML);
     }
     return parts.join("");
   }
@@ -708,6 +773,19 @@
       return { format, text: await res.text() };
     };
 
+    // owner request 2026-11-13 ("copy clean note fails on the first click"):
+    // the clipboard write must happen while the click's user-activation is
+    // still warm, so the export is PREFETCHED as soon as the popup opens and
+    // whenever the format radio changes — Copy almost never waits on network
+    let prefetch = null;
+    const startPrefetch = (format) => {
+      prefetch = { format, promise: loadExport(format).catch(() => null) };
+    };
+    startPrefetch(fmt());
+    pop.querySelectorAll("input[name=bca-fmt]").forEach((input) =>
+      input.addEventListener("change", () => startPrefetch(fmt()))
+    );
+
     const writeRich = async (html, plain) => {
       // rich paste (Word, Mail, Notion, WhatsApp-web…): text/html flavor with
       // a text/plain twin; falls back to the html source as plain text
@@ -726,18 +804,33 @@
     };
 
     const writePlain = async (text) => {
+      // owner request 2026-11-13: "copy clean note" failed on the FIRST click
+      // for many users. The old path awaited the fetch before touching the
+      // clipboard — by then the click's transient user-activation may have
+      // expired (NotAllowedError), and the bare execCommand fallback had no
+      // selected target. Now a hidden textarea is claimed + selected the
+      // moment the copy starts, the payload is filled when the data is ready,
+      // and BOTH write paths run (execCommand first, while the selection is
+      // still warm; the async clipboard API as the modern fallback).
+      const ta = document.createElement("textarea");
+      ta.value = " ";
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;top:0;left:0;opacity:0;";
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, 1);
+      let ok = false;
       try {
-        await navigator.clipboard.writeText(text);
-      } catch {
-        const ta = document.createElement("textarea");
         ta.value = text;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
         ta.select();
-        document.execCommand("copy");
-        ta.remove();
+        ta.setSelectionRange(0, text.length);
+        ok = document.execCommand("copy");
+      } catch { ok = false; }
+      if (!ok) {
+        try { await navigator.clipboard.writeText(text); ok = true; } catch { /* both failed */ }
       }
+      ta.remove();
+      if (!ok) throw new Error("clipboard blocked");
     };
 
     const copy = async () => {
@@ -751,8 +844,16 @@
           // the txt note instead
           await writeRich(html, html);
         } else {
-          const { text } = await loadExport(format);
-          await writePlain(text);
+          // the popup-open prefetch usually resolved before the click — the
+          // clipboard write then lands inside the still-warm user gesture
+          let data = prefetch && prefetch.format === format ? await prefetch.promise : null;
+          if (!data) data = await loadExport(format);
+          try {
+            await writePlain(data.text);
+          } catch {
+            await sleepMs(250); // one warm-gesture retry before giving up
+            await writePlain(data.text);
+          }
         }
         closePopup();
         toast(s.copied(format.toUpperCase()));
@@ -2006,7 +2107,10 @@
   let menuOutside = null;
   let menuEscape = null;
   function removeMenuDropdown() {
-    root().querySelectorAll(".bca-navmenu-drop").forEach((p) => p.remove());
+    // the dropdown lives INSIDE the navbar group — search document-wide,
+    // root() (a body-level div) never contains it (owner bug: toggle could
+    // open but never close; outside-click/Escape were dead too)
+    document.querySelectorAll(".bca-navmenu-drop").forEach((p) => p.remove());
     if (menuOutside) { document.removeEventListener("click", menuOutside, true); menuOutside = null; }
     if (menuEscape) { document.removeEventListener("keydown", menuEscape, true); menuEscape = null; }
   }
@@ -2083,7 +2187,7 @@
 
   /** the ⋯ dropdown — one item per feature the current user may use */
   function toggleMenuDropdown() {
-    if (root().querySelector(".bca-navmenu-drop")) { removeMenuDropdown(); return; }
+    if (document.querySelector(".bca-navmenu-drop")) { removeMenuDropdown(); return; }
     closePopup();
     removeAttLinks();
     const s = S();
@@ -2262,6 +2366,24 @@
     }
     loggedIn = true;
     meUser = me;
+    // owner request 2026-11-13: one-time migration — accounts created before
+    // the Bangla default carry langPref "en" without ever choosing it; flip
+    // them to Bangla ONCE, then respect every explicit switch forever
+    if (me?.langPref === "en" && !localStorage.getItem("bcaLangSeeded")) {
+      localStorage.setItem("bcaLangSeeded", "1");
+      try {
+        await fetch("/api/langPref", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ langPref: "bn" }),
+        });
+        localStorage.setItem("langPref", "bn");
+        if (meUser) meUser.langPref = "bn";
+        location.reload(); // re-init i18n cleanly in Bangla
+        return;
+      } catch { /* keep the current language on failure */ }
+    }
     await refreshFeatures();
     if (me.mustChangePassword) showForceChangeModal();
     else ensureNavButtons();
@@ -2555,6 +2677,57 @@
     }
   }
 
+  // #6 (owner request 2026-11-13): the bundled /admin page still renders the
+  // legacy "Choose download fields" card (preview box + Time/Username checks
+  // + Download TXT/JSON buttons) — the addon copy popup supersedes it. The
+  // card is identified by a button whose label contains download/ডাউনলোড
+  // (works in both app languages); the other /admin cards (chat on/off +
+  // delete) never match. React re-renders after SPA navigation, so both the
+  // MutationObserver and the loop re-apply.
+  function removeDownloadCard() {
+    if (!location.pathname.startsWith("/admin")) return;
+    document.querySelectorAll(".card").forEach((card) => {
+      if (!card.parentElement) return;
+      const hit = [...card.querySelectorAll("button, a")].some((b) =>
+        /download|ডাউনলোড/i.test(b.textContent || "")
+      );
+      if (hit) card.remove();
+    });
+  }
+
+  // #7 (owner request 2026-11-13): /admin scrolls past the app's 100dvh
+  // themed background (.container-fluid) and the raw white body shows below —
+  // ugly. Pin the themed background to the viewport (the theme classes
+  // .dark/.light sit on <body>, so the variables resolve there) and let the
+  // container grow with its content. The chat page is untouched — it fills
+  // exactly 100dvh. The style is removed when navigating away from /admin.
+  function applyAdminBgFix() {
+    const el = document.getElementById("bca-admin-bg-fix");
+    if (!location.pathname.startsWith("/admin")) {
+      if (el) el.remove();
+      return;
+    }
+    const styleEl = el || (() => {
+      const s = document.createElement("style");
+      s.id = "bca-admin-bg-fix";
+      document.head.appendChild(s);
+      return s;
+    })();
+    styleEl.textContent = `
+      html, body { min-height: 100%; }
+      body { background-color: var(--container-bg, #efeae2) !important;
+             background-image: var(--container-image, none) !important;
+             background-attachment: fixed !important; }
+      .container-fluid { height: auto !important; min-height: 100dvh; }`;
+  }
+
+  // re-apply the /admin fixes the moment React renders anything (the loop
+  // alone would leave the card visible for up to a tick — flashy)
+  const adminMo = new MutationObserver(() => {
+    removeDownloadCard();
+  });
+  adminMo.observe(document.documentElement, { childList: true, subtree: true });
+
   // probe pacing (owner report): every 1.2 s while logged in, 6 s while
   // logged out — but a VISIBLE LOGIN FORM means the user is typing right
   // now (owner task 2026-11-07: the post-login icons appeared only after a
@@ -2575,6 +2748,8 @@
     fixFab();
     fixAdminLinks();
     fixTitle();
+    removeDownloadCard();
+    applyAdminBgFix();
     // dense while logged in (1.2 s), while the login form is on screen
     // (1.2 s), otherwise sparse (6 s) — anonymous visitors still stay light
     const dense = sessionPollDelay === 1200 || loginFormVisible();

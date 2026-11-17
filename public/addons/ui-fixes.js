@@ -118,6 +118,57 @@
     }
   }
 
+  // #6 (owner request 2026-11-13): the bundled /admin page still renders the
+  // legacy "Choose download fields" card (preview box + Time/Username checks
+  // + Download TXT/JSON buttons) — the addon copy popup supersedes it. The
+  // card is identified by a button whose label contains download/ডাউনলোড
+  // (works in both app languages); the other /admin cards (chat on/off +
+  // delete) never match. React re-renders after SPA navigation, so both the
+  // MutationObserver and the loop re-apply.
+  function removeDownloadCard() {
+    if (!location.pathname.startsWith("/admin")) return;
+    document.querySelectorAll(".card").forEach((card) => {
+      if (!card.parentElement) return;
+      const hit = [...card.querySelectorAll("button, a")].some((b) =>
+        /download|ডাউনলোড/i.test(b.textContent || "")
+      );
+      if (hit) card.remove();
+    });
+  }
+
+  // #7 (owner request 2026-11-13): /admin scrolls past the app's 100dvh
+  // themed background (.container-fluid) and the raw white body shows below —
+  // ugly. Pin the themed background to the viewport (the theme classes
+  // .dark/.light sit on <body>, so the variables resolve there) and let the
+  // container grow with its content. The chat page is untouched — it fills
+  // exactly 100dvh. The style is removed when navigating away from /admin.
+  function applyAdminBgFix() {
+    const el = document.getElementById("bca-admin-bg-fix");
+    if (!location.pathname.startsWith("/admin")) {
+      if (el) el.remove();
+      return;
+    }
+    const styleEl = el || (() => {
+      const s = document.createElement("style");
+      s.id = "bca-admin-bg-fix";
+      document.head.appendChild(s);
+      return s;
+    })();
+    styleEl.textContent = `
+      html, body { min-height: 100%; }
+      body { background-color: var(--container-bg, #efeae2) !important;
+             background-image: var(--container-image, none) !important;
+             background-attachment: fixed !important; }
+      .container-fluid { height: auto !important; min-height: 100dvh; }`;
+  }
+
+  // re-apply the /admin fixes the moment React renders anything (the loop
+  // alone would leave the card visible for up to a tick — flashy)
+  const adminMo = new MutationObserver(() => {
+    removeDownloadCard();
+  });
+  adminMo.observe(document.documentElement, { childList: true, subtree: true });
+
   // probe pacing (owner report): every 1.2 s while logged in, 6 s while
   // logged out — but a VISIBLE LOGIN FORM means the user is typing right
   // now (owner task 2026-11-07: the post-login icons appeared only after a
@@ -138,6 +189,8 @@
     fixFab();
     fixAdminLinks();
     fixTitle();
+    removeDownloadCard();
+    applyAdminBgFix();
     // dense while logged in (1.2 s), while the login form is on screen
     // (1.2 s), otherwise sparse (6 s) — anonymous visitors still stay light
     const dense = sessionPollDelay === 1200 || loginFormVisible();
