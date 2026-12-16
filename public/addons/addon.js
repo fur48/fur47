@@ -82,7 +82,7 @@
       fmtTxt: "📝 Clean note (TXT)",
       fmtTxtDesc: "HTML stripped, ready for a notebook",
       fmtHtml: "🎨 As shown (HTML)",
-      fmtHtmlDesc: "The exact chat look — loads the full history, then copies the real page",
+      fmtHtmlDesc: "The full history, built from the repository data and rendered in the browser",
       fmtJson: "🧾 Raw data (JSON)",
       fmtJsonDesc: "Full details incl. reactions and edits",
       copyBtn: "📋 Copy",
@@ -201,7 +201,7 @@
       fmtTxt: "📝 সুন্দর নোট (TXT)",
       fmtTxtDesc: "HTML বাদ, নোট-বুকে রাখার উপযোগী",
       fmtHtml: "🎨 যেমন দেখায় (HTML)",
-      fmtHtmlDesc: "চ্যাটে ঠিক যেমন দেখায় — পুরো হিস্ট্রি লোড করে আসল পেজটাই কপি হয়",
+      fmtHtmlDesc: "পুরো হিস্ট্রি রিপোজিটরি ডেটা থেকে বানায় ও ব্রাউজারে রেন্ডার করে",
       fmtJson: "🧾 কাঁচা ডেটা (JSON)",
       fmtJsonDesc: "রিঅ্যাকশন, সম্পাদনাসহ পূর্ণ তথ্য",
       copyBtn: "📋 কপি",
@@ -482,40 +482,176 @@
     });
   }
 
-  // ---------- "as shown" HTML export: capture the real chat DOM ----------
-  // no hand-made template — the live React nodes themselves are cloned, so the
-  // copy looks exactly like the browser. Full history is loaded by auto-
-  // scrolling to the top (the app fetches older pages while scrolling).
+  // ---------- "as shown" HTML export: clone the real chat DOM, fill from data ----------
+  // The full history comes from the message repository (data/Message.json on
+  // disk, the shared gist in production), fetched and JSON.parsed in the
+  // browser. No virtualized-list scraping and no "Load more" paging: every
+  // message is in the payload. Each message is rendered by cloning the live
+  // chat's own node and replacing only the data fields, so the copy keeps the
+  // app's exact classes/avatar/time/menus/body/reactions structure — no
+  // hand-made wrapper or <style>.
   const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  function messageNodes() {
-    return [...document.querySelectorAll('div[id^="message-"]')];
+  /** the chat's avatar color: hsl(sum(charCodes)%360, 70%, 50%), serialized
+      the way the chat DOM shows it (rgb) */
+  function avatarColor(username) {
+    let sum = 0;
+    for (const ch of String(username || "")) sum += ch.charCodeAt(0);
+    const hue = sum % 360;
+    const s = 0.7, l = 0.5;
+    const c = (1 - Math.abs(2 * l - 1)) * s;
+    const x = c * (1 - Math.abs((hue / 60) % 2 - 1));
+    const m = l - c / 2;
+    let r = 0, g = 0, b = 0;
+    if (hue < 60) [r, g, b] = [c, x, 0];
+    else if (hue < 120) [r, g, b] = [x, c, 0];
+    else if (hue < 180) [r, g, b] = [0, c, x];
+    else if (hue < 240) [r, g, b] = [0, x, c];
+    else if (hue < 300) [r, g, b] = [x, 0, c];
+    else [r, g, b] = [c, 0, x];
+    const to = (v) => Math.round((v + m) * 255);
+    return `rgb(${to(r)}, ${to(g)}, ${to(b)})`;
   }
 
-  function findChatScroller() {
-    let el = messageNodes()[0]?.parentElement;
-    while (el && el !== document.body) {
-      const cs = getComputedStyle(el);
-      if (/(auto|scroll)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 50) return el;
-      el = el.parentElement;
+  const MONTHS_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const MONTHS_BN = ["জানুয়ারি", "ফেব্রুয়ারি", "মার্চ", "এপ্রিল", "মে", "জুন", "জুলাই", "আগস্ট", "সেপ্টেম্বর", "অক্টোবর", "নভেম্বর", "ডিসেম্বর"];
+
+  /** the chat's Ec() visible label — Asia/Dhaka, "hh:mm aa" for today,
+      "dd MMM yyyy hh:mm aa" for older */
+  function chatTimeLabel(iso, lang) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso || "");
+    const p = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Dhaka", year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hour12: false,
+    }).formatToParts(d).reduce((a, x) => (a[x.type] = x.value, a), {});
+    const hour24 = Number(p.hour);
+    const h12 = hour24 % 12 || 12;
+    const ampm = hour24 < 12 ? (lang === "en" ? "AM" : "পূর্বাহ্ন") : (lang === "en" ? "PM" : "অপরাহ্ন");
+    const time = `${String(h12).padStart(2, "0")}:${p.minute} ${ampm}`;
+    const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dhaka", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+    if (`${p.year}-${p.month}-${p.day}` === today) return time;
+    const months = lang === "en" ? MONTHS_EN : MONTHS_BN;
+    return `${p.day} ${months[Number(p.month) - 1]} ${p.year} ${time}`;
+  }
+
+  /** the addon's media bubble, injected into .message-body by media.js */
+  function buildMediaHost(media) {
+    const host = document.createElement("div");
+    host.className = "bca-media";
+    if (/^audio\//i.test(media.mime || "")) {
+      const audio = document.createElement("audio");
+      audio.controls = true;
+      audio.preload = "metadata";
+      audio.src = `/api/chat/media/${encodeURIComponent(media.mediaId)}`;
+      host.appendChild(audio);
+      if (media.seconds) {
+        const d = document.createElement("span");
+        d.className = "bca-media-dur";
+        d.textContent = media.seconds + "s";
+        host.appendChild(d);
+      }
+    } else if (/^image\//i.test(media.mime || "")) {
+      const img = document.createElement("img");
+      img.className = "bca-media-img";
+      img.loading = "lazy";
+      img.alt = "photo";
+      img.src = `/api/chat/media/${encodeURIComponent(media.mediaId)}`;
+      host.appendChild(img);
     }
-    return null;
+    return host;
   }
 
-  function cleanMessageClone(node) {
-    // keep the node EXACTLY as the browser renders it — the user pastes the
-    // raw rendered html (position/top included); nothing is flattened here
+  /** clone the live chat's message node and fill it with one raw repository
+      message — same classes/avatar/time/menus/body/reactions as the app */
+  function buildMessageNode(template, m, meUsername, lang, idBase = 0) {
+    const node = template.cloneNode(true);
+    const self = m.username === meUsername;
+    node.id = "message-" + m.id;
+    node.className = `d-flex chat-bubble${self ? " chat-bubble-self" : ""} `;
+    node.style.position = "absolute";
+    node.style.top = "0px";
+    node.style.width = "100%";
+    const bubble = node.firstElementChild;
+    if (!bubble) return node;
+    const avatar = bubble.firstElementChild;
+    if (avatar) {
+      avatar.textContent = String(m.username || "").charAt(0).toUpperCase();
+      avatar.style.backgroundColor = avatarColor(m.username);
+    }
+    const msg = bubble.lastElementChild;
+    if (!msg) return node;
+    msg.className = "d-flex flex-column chat-bubble-message  undefined";
+    msg.setAttribute("aria-label", `${m.username || "?"} ${m.text || ""}`);
+    const name = msg.querySelector(".message-header b");
+    if (name) name.textContent = m.username || "?";
+    const timeSpan = msg.querySelector(".message-header .time span");
+    if (timeSpan) timeSpan.textContent = chatTimeLabel(m.time, lang);
+    // renumber the cloned menus' React ids so they stay unique per message
+    let r = 0;
+    node.querySelectorAll("[id]").forEach((el) => {
+      if (!el.id.includes(":r")) return;
+      el.id = el.id.replace(/:r\d+:/, `:r${idBase + r}:`);
+      r++;
+    });
+    const header = msg.firstElementChild;
+    const bodyWrap = header && header.nextElementSibling;
+    if (bodyWrap) {
+      bodyWrap.innerHTML = "";
+      if (m.replyTo && m.replyTo.username) {
+        const reply = document.createElement("div");
+        reply.className = "reply-section";
+        const who = document.createElement("span");
+        who.className = "replied-to";
+        who.textContent = m.replyTo.username;
+        const rt = document.createElement("span");
+        rt.className = "message-body";
+        rt.innerHTML = m.replyTo.text ?? "";
+        reply.append(who, rt);
+        bodyWrap.appendChild(reply);
+      }
+      const body = document.createElement("div");
+      body.className = `message-body ${m.role === 100 ? "admin" : ""}`;
+      body.innerHTML = m.text ?? "";
+      if (m.media) body.appendChild(buildMediaHost(m.media));
+      bodyWrap.appendChild(body);
+    }
+    msg.querySelectorAll(":scope > .time.align-self-end").forEach((el) => el.remove());
+    if (m.edited_at) {
+      const edited = document.createElement("div");
+      edited.className = "time text-muted small align-self-end me-1";
+      edited.textContent = "📝 " + (lang === "en" ? "(edited)" : "(সম্পাদিত)");
+      const reactions = msg.querySelector(":scope > .reactions");
+      if (reactions) reactions.before(edited); else msg.appendChild(edited);
+    }
+    const reactions = msg.querySelector(":scope > .reactions");
+    if (reactions) {
+      reactions.innerHTML = "";
+      for (const [emoji, rx] of Object.entries(m.reactions || {})) {
+        if (!rx || !Array.isArray(rx.usernames) || !rx.usernames.length) continue;
+        const wrap = document.createElement("div");
+        const emojiDiv = document.createElement("div");
+        emojiDiv.className = "reaction-emoji";
+        const counter = document.createElement("div");
+        counter.textContent = `${emoji} ${rx.usernames.length}`;
+        const list = document.createElement("div");
+        list.className = "reaction-username-list";
+        for (const u of rx.usernames) {
+          const p = document.createElement("p");
+          p.className = "reaction-username";
+          p.textContent = u;
+          list.appendChild(p);
+        }
+        emojiDiv.append(counter, list);
+        wrap.appendChild(emojiDiv);
+        reactions.appendChild(wrap);
+      }
+    }
+    prepareClipboardNode(node);
     return node;
   }
 
-  function escapeClipboardHtml(text) {
-    return String(text ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
-  }
-
-  /** paste-ready fragment: rewrite the app-relative URLs the clones carry
+  /** paste-ready fragment: rewrite the app-relative URLs the built nodes carry
       (media bubbles point at /api/chat/media/…) to absolute ones — outside
       the app a relative src silently renders as a broken image */
   function prepareClipboardNode(node) {
@@ -528,69 +664,45 @@
     return node;
   }
 
-  /** the bundled app's own "Load more" button (top of the chat panel),
-      matched by its rendered label in both app languages */
-  function findLoadMoreButton() {
-    const labels = ["Load more", "আরও মেসেজ লোড করুন", "আরো মেসেজ লোড করুন"];
-    for (const b of document.querySelectorAll(".chat-panel button, .chat-panel label, .chat-panel a, button.load-btn")) {
-      const txt = (b.textContent || "").trim();
-      if (labels.includes(txt)) return b;
-    }
-    return null;
-  }
-
   async function captureMessagesHtml(progress) {
-    const scroller = findChatScroller();
-    const seen = new Map(); // id -> clone (virtualization may unmount as we scroll)
-    const grab = () => {
-      for (const n of messageNodes()) {
-        const id = parseInt(n.id.slice("message-".length), 10);
-        if (Number.isFinite(id) && !seen.has(id)) seen.set(id, n.cloneNode(true));
-      }
-    };
-    grab();
-    if (scroller) {
-      let stale = 0;
-      let prev = seen.size;
-      let clickRounds = 0;
-      for (let i = 0; i < 400 && stale < 5 && clickRounds < 30; i++) {
-        scroller.scrollTop = 0; // jumping to the top makes the app page in older history
-        await sleepMs(320);
-        grab();
-        if (progress) progress(seen.size);
-        if (seen.size === prev) {
-          stale++;
-          // owner request 2026-11-13: the virtualized list does NOT page on
-          // scroll — older history only arrives via the app's own "Load more"
-          // button, so click it ourselves whenever the scroll pass goes quiet
-          const btn = findLoadMoreButton();
-          if (btn && !btn.disabled) {
-            btn.click();
-            clickRounds++;
-            stale = 0;
-            await sleepMs(450);
-            grab();
-            if (progress) progress(seen.size);
-          }
-        } else { stale = 0; prev = seen.size; }
-      }
-      scroller.scrollTop = scroller.scrollHeight; // back to the live bottom
+    // full history from the message repository — data/Message.json on disk,
+    // the shared gist in production — fetched and JSON.parsed here in the
+    // browser, so the copy can't be truncated by virtualization/paging
+    const res = await fetch(`/api/chat/export?format=raw&lang=${curLang()}`, { credentials: "same-origin" });
+    if (!res.ok) throw new Error("export unavailable");
+    const messages = JSON.parse(await res.text());
+    if (progress) progress(messages.length);
+    if (!messages.length) throw new Error("no messages on screen");
+    // the live chat node is the template — its classes/avatar/menus are the
+    // app's own; only the data fields are replaced per message
+    const template = document.querySelector('div[id^="message-"]');
+    if (!template) throw new Error("no messages on screen");
+    const lang = curLang();
+    const sorted = messages.slice().sort((a, b) => a.id - b.id);
+    // measure at the chat's width so the absolute tops stack like the list
+    const col = template.parentElement;
+    const width = (col && col.clientWidth) || (window.innerWidth - 48) || 800;
+    const measure = document.createElement("div");
+    measure.style.cssText = `position:relative;visibility:hidden;pointer-events:none;left:-99999px;top:0;width:${width}px;`;
+    document.body.appendChild(measure);
+    let base = 0;
+    const nodes = sorted.map((m) => {
+      const n = buildMessageNode(template, m, meUser?.username, lang, base);
+      base += 100;
+      return n;
+    });
+    let top = 0;
+    for (const n of nodes) {
+      n.style.top = "0px";
+      measure.appendChild(n);
+      const h = n.offsetHeight || 90;
+      n.style.top = `${top}px`;
+      top += h;
     }
-    // owner request 2026-11-13: an empty screen must not kill the copy —
-    // fall back to the server's txt export so the clipboard always holds
-    // the FULL conversation
-    if (!seen.size) {
-      const res = await fetch(`/api/chat/export?format=txt&lang=${curLang()}`, { credentials: "same-origin" });
-      if (!res.ok) throw new Error("no messages on screen");
-      return `<pre style="white-space:pre-wrap;font-family:inherit">${escapeClipboardHtml(await res.text())}</pre>`;
-    }
-    // the copy IS the rendered fragments — byte-for-byte what the browser has,
-    // one <div id="message-N">…</div> per message, joined in id order
-    const parts = [];
-    for (const id of [...seen.keys()].sort((a, b) => a - b)) {
-      parts.push(prepareClipboardNode(cleanMessageClone(seen.get(id))).outerHTML);
-    }
-    return parts.join("");
+    document.body.removeChild(measure);
+    // app-relative media/quote URLs → absolute, like the old DOM copy
+    // (buildMessageNode already prepared each node)
+    return nodes.map((n) => n.outerHTML).join("");
   }
 
   // ---------- delete-history: ONE shared flow for every entry point ----------
@@ -705,6 +817,10 @@
     // whenever the format radio changes — Copy almost never waits on network
     let prefetch = null;
     const startPrefetch = (format) => {
+      // html is built from the raw repository data at click time (see
+      // captureMessagesHtml) — prefetching the server's formatted html would
+      // be a different, media-less render, so skip it
+      if (format === "html") { prefetch = null; return; }
       prefetch = { format, promise: loadExport(format).catch(() => null) };
     };
     startPrefetch(fmt());
@@ -2132,7 +2248,13 @@
     if (canDel) items += '<button class="bca-navmenu-item bca-danger-item" data-mi="del" type="button">' + TRASH_SVG + "<span>" + s.delMenu + "</span></button>";
     if (!items) return; // nothing permitted — never draw an empty menu
     pop.innerHTML = items;
-    group.appendChild(pop);
+    // owner bug report 2026-11-17: mounting inside the NAVBAR group left the
+    // dropdown outside .bca-root, so every --bca-* variable resolved to
+    // nothing — transparent card/items, currentColor borders, no red on the
+    // danger item (exactly the flat look in the owner's screenshot). All the
+    // other popups mount in root(); this one now does too. position:fixed
+    // keeps the screen placement identical.
+    root().appendChild(pop);
     menuOutside = (e) => {
       if (!pop.contains(e.target) && !e.target.closest(".bca-navmenu")) removeMenuDropdown();
     };

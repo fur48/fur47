@@ -97,9 +97,17 @@ const exportChat = async (req, res) => {
         if (!(0, permissions_1.canUseCopyAll)(settings[0], req.session?.userInfo)) {
             return res.status(403).json({ message: "client_error.admin_only" });
         }
-        const format = ["json", "html"].includes(req.query?.format) ? req.query.format : "txt";
+        const format = ["json", "html", "raw"].includes(req.query?.format) ? req.query.format : "txt";
         const lang = req.query?.lang === "en" ? "en" : "bn";
-        if (format === "json") {
+        if (format === "raw") {
+            // raw stored messages (data/Message.json shape) — the addon parses
+            // this in the browser and builds the "As shown (HTML)" copy, so the
+            // full history is never limited by the virtualized list
+            const data = await chatService_1.buildExportRaw();
+            res.setHeader("Content-Disposition", 'inline; filename="chat-export-raw.json"');
+            res.status(200).json(data);
+        }
+        else if (format === "json") {
             const data = await (0, chatService_1.buildExportJson)();
             res.setHeader("Content-Disposition", 'inline; filename="chat-export.json"');
             res.status(200).json(data);

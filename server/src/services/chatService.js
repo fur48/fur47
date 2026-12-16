@@ -76,6 +76,14 @@ const buildExportJson = async () => {
     }));
 };
 exports.buildExportJson = buildExportJson;
+/**
+ * raw full history — the stored Message shape (id, media, role, reactions,
+ * edited_at…), i.e. what data/Message.json holds on disk. The addon's
+ * "As shown (HTML)" fetches this and JSON.parses it in the browser, so the
+ * copy can never be truncated by the virtualized list / "Load more" paging.
+ */
+const buildExportRaw = async () => await getAllMessages();
+exports.buildExportRaw = buildExportRaw;
 /** localized labels for the plain-text export (the room is bn/en bilingual) */
 const TXT_I18N = {
     bn: {

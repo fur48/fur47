@@ -46,13 +46,15 @@
           silence: "No sound captured — please try recording again",
           up: "Uploading…", toobig: "Too large — pick a smaller photo",
           mic: "Microphone unavailable", deny: "Recording failed — check the mic permission",
-          sending: "Sending…", sendFail: "Could not send — please try again" },
+          sending: "Sending…", sendFail: "Could not send — please try again",
+          pasteTitle: "Send this photo?", pasteSend: "🖼️ Send", pasteCancel: "Cancel" },
     bn: { rec: "ভয়েস রেকর্ড", stop: "পাঠান", cancel: "রেকর্ড বাতিল", photo: "ছবি পাঠান",
           recMax: "সর্বোচ্চ ৯০ সেকেন্ড", recShort: "খুব ছোট — কিছু পাঠানো হয়নি, আবার চেষ্টা করুন",
           silence: "রেকর্ডিং-এ শব্দ পাওয়া যায়নি — আবার চেষ্টা করুন",
           up: "আপলোড হচ্ছে…", toobig: "খুব বড় — ছোট ছবি দিন",
           mic: "মাইক পাওয়া যাচ্ছে না", deny: "রেকর্ড হয়নি — মাইক-পারমিশন দেখুন",
-          sending: "পাঠানো হচ্ছে…", sendFail: "পাঠানো যায়নি — আবার চেষ্টা করুন" },
+          sending: "পাঠানো হচ্ছে…", sendFail: "পাঠানো যায়নি — আবার চেষ্টা করুন",
+          pasteTitle: "এই ছবিটা পাঠাবেন?", pasteSend: "🖼️ পাঠান", pasteCancel: "বাতিল" },
   };
   const lang = () => (localStorage.getItem("langPref") === "en" ? "en" : "bn");
   const tt = (k) => T[lang()][k] || k;
@@ -346,6 +348,83 @@
       toast(String(e?.message) === "big" ? tt("toobig") : tt("deny"));
     }
   }
+
+  // ---------- clipboard paste → PREVIEW → confirm/cancel (owner request
+  // 2026-11-17): Ctrl+V with an image on the clipboard must NOT upload
+  // immediately — a dialog shows the picture first and nothing leaves the
+  // browser until "পাঠান". The confirm path reuses sendPhoto() unchanged,
+  // so compression, the size cap, upload and the send-ack flow are the
+  // exact same pipeline the 🖼️ file-picker button uses.
+  let pasteModal = null; // { file, url, el, esc }
+  function closePasteModal() {
+    if (!pasteModal) return;
+    const m = pasteModal;
+    pasteModal = null;
+    document.removeEventListener("keydown", m.esc, true);
+    m.el.remove();
+    if (m.url) URL.revokeObjectURL(m.url);
+  }
+  function openPastePreview(file) {
+    closePasteModal(); // a second paste while open swaps in the new picture
+    const url = URL.createObjectURL(file);
+    const el = document.createElement("div");
+    el.className = "bca-paste-modal";
+    el.innerHTML = `
+      <div class="bca-paste-card" role="dialog" aria-modal="true">
+        <div class="bca-paste-title"></div>
+        <img class="bca-paste-img" alt="">
+        <div class="bca-paste-meta"></div>
+        <div class="bca-paste-actions">
+          <button type="button" class="bca-paste-send"></button>
+          <button type="button" class="bca-paste-cancel"></button>
+        </div>
+      </div>`;
+    el.querySelector(".bca-paste-title").textContent = tt("pasteTitle");
+    el.querySelector(".bca-paste-img").src = url;
+    const kb = Math.max(1, Math.round(file.size / 1024));
+    el.querySelector(".bca-paste-meta").textContent =
+      (file.name && file.name.toLowerCase() !== "image.png" ? file.name + " · " : "") + kb + " KB";
+    const send = el.querySelector(".bca-paste-send");
+    send.textContent = tt("pasteSend");
+    const cancel = el.querySelector(".bca-paste-cancel");
+    cancel.textContent = tt("pasteCancel");
+    send.addEventListener("click", (e) => { e.stopPropagation(); closePasteModal(); sendPhoto(file); });
+    cancel.addEventListener("click", (e) => { e.stopPropagation(); closePasteModal(); });
+    // backdrop click = cancel (clicks inside the card never reach the backdrop)
+    el.addEventListener("mousedown", (e) => { if (e.target === el) closePasteModal(); });
+    const esc = (e) => { if (e.key === "Escape") { e.stopPropagation(); closePasteModal(); } };
+    document.addEventListener("keydown", esc, true);
+    document.body.appendChild(el);
+    pasteModal = { file, url, el, esc };
+  }
+  /** the paste may only be claimed on the chat screen, and only when no
+      OTHER editor owns it (notepad, admin HTML editor, login fields…) —
+      pasting with the composer focused, or with nothing focused while the
+      chat is open, both land here */
+  function pasteTargetAllowed(target) {
+    const composer = composerTextarea();
+    if (!composer) return false;
+    const editable = target && target.closest
+      ? target.closest('input, textarea, [contenteditable="true"], [contenteditable=""]')
+      : null;
+    if (editable && editable !== composer) return false;
+    return true;
+  }
+  document.addEventListener("paste", (e) => {
+    try {
+      if (!window.__bcaSession?.loggedIn) return;
+      if (backendOk === false || mediaAllowed === false) return;
+      if (!pasteTargetAllowed(e.target)) return;
+      const dt = e.clipboardData;
+      if (!dt || !dt.files || !dt.files.length) return;
+      const file = Array.prototype.find.call(dt.files, (f) => /^image\//.test(f.type));
+      if (!file) return; // plain-text paste — the app handles it unchanged
+      e.preventDefault();
+      e.stopPropagation();
+      backendReady(); // refresh the cached permission in the background
+      openPastePreview(file);
+    } catch { /* never break the app's own paste */ }
+  }, true);
 
   // ---------- composer buttons ----------
   function ensureComposerButtons() {
